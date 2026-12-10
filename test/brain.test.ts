@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Brain, LlmError, clean, parseReply, systemPrompt } from '../src/brain.js';
 import { Store } from '../src/store.js';
+import { typingMs } from '../src/bot.js';
 import { env } from '../src/config.js';
 
 const cfg = env.parse({ TELEGRAM_BOT_TOKEN: 'x'.repeat(20), LLM_API_KEY: 'k' });
@@ -59,6 +60,17 @@ describe('parseReply', () => {
     const p = parseReply('[react:🍕]ねえ\n\nきいて');
     expect(p.react).toBeUndefined();
     expect(p.bubbles).toEqual(['ねえ', 'きいて']);
+  });
+});
+
+describe('pacing', () => {
+  it('never sends more than three bubbles', () => {
+    expect(parseReply('a[next]b[next]c[next]d[next]e').bubbles).toEqual(['a', 'b', 'c\nd\ne']);
+    expect(parseReply('すごいね\n[次] 何人？').bubbles).toEqual(['すごいね', '何人？']);
+  });
+  it('takes longer to type longer bubbles, ignoring the English line', () => {
+    expect(typingMs('うん\n*Yeah*')).toBe(1500 + 2 * 180);
+    expect(typingMs('あ'.repeat(200))).toBe(12_000);
   });
 });
 

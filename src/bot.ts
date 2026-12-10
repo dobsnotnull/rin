@@ -11,6 +11,12 @@ const HOUR = 3600_000;
 /** Wait this long after your last text before answering, so a few quick texts get one reply. */
 const GATHER_MS = 3500;
 
+/** Roughly how long a person takes to type a bubble on a phone (the English line under it doesn't count). */
+export function typingMs(bubble: string) {
+  const japanese = bubble.split('\n').filter((l) => !/^\*.*\*$/.test(l.trim())).join('');
+  return Math.min(12_000, 1500 + japanese.length * 180);
+}
+
 export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
   const allowed = new Set(env.ALLOWED_USER_IDS);
   const busy = new Set<string>();
@@ -31,13 +37,17 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
   };
 
   /** Sends bubbles one by one with a human typing pause between them. */
-  const sendBubbles = async (chatId: number, bubbles: string[]) => {
+  const sendBubbles = async (chatId: number, bubbles: string[], thought = 0) => {
     let lastId: number | undefined;
     for (let i = 0; i < bubbles.length; i++) {
       const text = bubbles[i]!;
-      if (i > 0) {
-        void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
-        await sleep(Math.min(4500, Math.max(1000, 500 + text.length * 45)));
+      // Pause about as long as a person takes to type this bubble (the first one partly happened while the model thought).
+      const typed = typingMs(text);
+      const wait = i === 0 ? Math.max(0, typed - thought) : typed;
+      if (wait > 0) {
+        const stopTyping = typing(chatId);
+        await sleep(wait);
+        stopTyping();
       }
       const reply_markup = i === bubbles.length - 1 ? buttons() : undefined;
       const m = await bot.api.sendMessage(chatId, toTelegramHtml(text), { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup })
@@ -50,6 +60,7 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
   /** Asks the model, then sends the reply as bubbles and saves everything. `extra` is a one-off cue that isn't stored. */
   const speak = async (chatId: number, chat: Chat, history: Msg[], extra?: string, reactTo?: number) => {
     const stopTyping = typing(chatId);
+    const started = Date.now();
     let raw: string;
     try {
       raw = await brain.chat(prompt(chat), extra ? [...history, { role: 'user', content: extra }] : history);
@@ -59,7 +70,7 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
     if (!p.bubbles.length && !p.react) p.bubbles.push('ん？');
     const said: Msg[] = p.bubbles.length ? [{ role: 'assistant', content: p.bubbles.join('\n[next]\n') }] : [];
     store.save(chatId, store.addFacts({ ...store.chat(chatId), messages: [...history, ...said] }, p.remember));
-    if (p.bubbles.length) await sendBubbles(chatId, p.bubbles);
+    if (p.bubbles.length) await sendBubbles(chatId, p.bubbles, Date.now() - started);
   };
 
   // Rin is a one-on-one friend: private chats only, and only the people on the list.
