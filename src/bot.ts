@@ -10,6 +10,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const HOUR = 3600_000;
 /** Wait this long after your last text before answering, so a few quick texts get one reply. */
 const GATHER_MS = 3500;
+/** Replies between emoji reactions, at the least. */
+const REACT_GAP = 6;
 
 /** Roughly how long a person takes to type a bubble on a phone (the English line under it doesn't count). */
 export function typingMs(bubble: string) {
@@ -66,10 +68,13 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
       raw = await brain.chat(prompt(chat), extra ? [...history, { role: 'user', content: extra }] : history);
     } finally { stopTyping(); }
     const p = parseReply(raw);
-    if (reactTo && p.react) await bot.api.setMessageReaction(chatId, reactTo, [{ type: 'emoji', emoji: p.react as '❤' }]).catch(() => {});
-    if (!p.bubbles.length && !p.react) p.bubbles.push('ん？');
+    // Reactions stay rare even if the model asks for one: at most one every few replies.
+    const reacted = Boolean(reactTo && p.react && chat.sinceReact >= REACT_GAP);
+    if (reacted) await bot.api.setMessageReaction(chatId, reactTo!, [{ type: 'emoji', emoji: p.react as '❤' }]).catch(() => {});
+    if (!p.bubbles.length && !reacted) p.bubbles.push('ん？');
     const said: Msg[] = p.bubbles.length ? [{ role: 'assistant', content: p.bubbles.join('\n[next]\n') }] : [];
-    store.save(chatId, store.addFacts({ ...store.chat(chatId), messages: [...history, ...said] }, p.remember));
+    const latest = store.chat(chatId);
+    store.save(chatId, store.addFacts({ ...latest, messages: [...history, ...said], sinceReact: reacted ? 0 : latest.sinceReact + 1 }, p.remember));
     if (p.bubbles.length) await sendBubbles(chatId, p.bubbles, Date.now() - started);
   };
 

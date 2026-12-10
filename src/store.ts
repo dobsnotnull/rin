@@ -16,6 +16,8 @@ export interface Chat {
   nextPingAt: number;
   /** Check-ins sent since the friend last replied. */
   pings: number;
+  /** Replies since Rin last put an emoji reaction on a message. */
+  sinceReact: number;
 }
 
 const MAX_FACTS = 80;
@@ -33,7 +35,7 @@ export class Store {
 
   chat(id: number): Chat {
     const r = this.db.prepare('SELECT data FROM chats WHERE id = ?').get(id) as { data: string } | undefined;
-    const base: Chat = { messages: [], level: this.defaults.level, corrections: true, facts: [...this.defaults.facts], lastUserAt: 0, nextPingAt: 0, pings: 0 };
+    const base: Chat = { messages: [], level: this.defaults.level, corrections: true, facts: [...this.defaults.facts], lastUserAt: 0, nextPingAt: 0, pings: 0, sinceReact: 0 };
     return r ? { ...base, ...JSON.parse(r.data) as Partial<Chat> } : base;
   }
 
