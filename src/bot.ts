@@ -82,7 +82,7 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
     const c = store.chat(ctx.chat.id);
     store.save(ctx.chat.id, { ...c, lastUserAt: Date.now(), nextPingAt: Date.now() + rand(env.CHECKIN_AFTER_HOURS), pings: 0 });
     if (c.messages.length) return ctx.reply('おかえり〜！😊');
-    await sendBubbles(ctx.chat.id, ['やっほー！凛（りん）だよ 👋\n*Hiya! I\'m Rin.*', 'とうきょうに すんでるの。よろしくね！\n*I live in Tokyo. Nice to meet you!*', 'ねえ、なまえ おしえて？😊\n*Hey, tell me your name?*']);
+    await sendBubbles(ctx.chat.id, ['やっほー！凛（りん）だよ 👋\n*Hiya! I\'m Rin.*', 'とうきょうで ペンテスターしてる。よろしく 😎\n*I\'m a pentester in Tokyo. Nice to meet you.*', 'ねえ、なまえ おしえて？😊\n*Hey, tell me your name?*']);
   });
 
   bot.command('help', (ctx) => ctx.reply(
@@ -198,7 +198,7 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
       working.add(chatId);
       try {
         const hours = Math.round((Date.now() - c.lastUserAt) / HOUR);
-        const cue = `[No new message from your friend: it's been about ${hours} hours since they last texted${c.pings ? ', and they haven\'t answered your last text yet' : ''}. Text them first, the way a real friend would: ask how they're doing or how something they told you went, share something from your day, or bring up something fun (a creepy story, a song, a Japan thing). Don't make a big deal of the silence.]`;
+        const cue = `[No new message from your friend: it's been about ${hours} hours since they last texted${c.pings ? ', and they haven\'t answered your last text yet' : ''}. Text them first, the way a real friend would: ask how they're doing or how something they told you went, share something from your day (work, a CTF, a CoD match, Mochi), drop a pentest tip, or bring up something fun (a creepy story, a song, a Japan thing). Don't make a big deal of the silence.]`;
         const history = c.messages.slice(-env.HISTORY);
         while (history[0]?.role === 'assistant') history.shift();
         store.save(chatId, { ...c, pings: c.pings + 1, nextPingAt: Date.now() + rand([18, 30]) });
