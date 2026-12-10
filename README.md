@@ -2,11 +2,15 @@
 
 A Telegram friend you talk to in Japanese.
 
-Rin is a 23-year-old from Tokyo. She works at a café in Shimokitazawa, studies illustration, loves anime and city pop, and has recently got into Afrobeats. She texts in casual Japanese pitched at your level and remembers what you talk about.
+Rin is a 23-year-old from Tokyo. She works at a café in Shimokitazawa, studies illustration, and lives with her cat Mochi. She's deep into J-horror, Japanese urban legends and lucid dreaming, loves city pop, J-rock and anime, and has recently got into Afrobeats. She texts in casual Japanese pitched at your level and remembers what you talk about.
 
 - **Levels** (`/level`): beginner (N5, with English under every message), intermediate, advanced
 - **Corrections** (`/fix`): a short ✏️ line at the end of her message when your Japanese has a real mistake
 - **🇬🇧 English** and **📖 Reading** (furigana + romaji) buttons under every message
+- Texts like a person: several short bubbles with typing pauses, the odd emoji, and emoji reactions on your messages
+- Waits a moment when you send a few texts in a row, then answers them together
+- Texts you first when you've gone quiet for a while (only at sensible hours, and she stops after two unanswered texts)
+- Remembers things about you long-term (`/memory`): school, people, crushes, dreams
 - Knows your local time, so she won't say おはよう at midnight
 - Private: only the Telegram ids you list can talk to her
 

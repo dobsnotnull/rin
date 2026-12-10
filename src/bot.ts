@@ -1,38 +1,72 @@
 import { Bot, GrammyError, InlineKeyboard, type Context } from 'grammy';
 import { LEVELS, type Env, type Level } from './config.js';
-import type { Store, Msg } from './store.js';
-import { LlmError, systemPrompt, type Brain } from './brain.js';
-import { splitMarkdown, toTelegramHtml } from './render.js';
+import type { Store, Msg, Chat } from './store.js';
+import { LlmError, parseReply, systemPrompt, type Brain } from './brain.js';
+import { toTelegramHtml } from './render.js';
 
 const buttons = () => new InlineKeyboard().text('🇬🇧 English', 'en').text('📖 Reading', 'rd');
 const LEVEL_LABEL: Record<Level, string> = { beginner: '🌱 Beginner (N5)', intermediate: '🌿 Intermediate (N4–N3)', advanced: '🌳 Advanced' };
-
-/** Keeps "typing…" showing while Rin thinks. */
-function typing(ctx: Context) {
-  const ping = () => void ctx.replyWithChatAction('typing').catch(() => {});
-  ping();
-  const t = setInterval(ping, 4500);
-  return () => clearInterval(t);
-}
-
-async function send(ctx: Context, markdown: string) {
-  const parts = splitMarkdown(markdown);
-  for (let i = 0; i < parts.length; i++) {
-    const reply_markup = i === parts.length - 1 ? buttons() : undefined;
-    await ctx.reply(toTelegramHtml(parts[i]!), { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup })
-      .catch(() => ctx.reply(parts[i]!, { reply_markup }));
-  }
-}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const HOUR = 3600_000;
+/** Wait this long after your last text before answering, so a few quick texts get one reply. */
+const GATHER_MS = 3500;
 
 export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
   const allowed = new Set(env.ALLOWED_USER_IDS);
   const busy = new Set<string>();
+  const inbox = new Map<number, { texts: string[]; lastMsgId: number; timer?: NodeJS.Timeout }>();
+  const working = new Set<number>();
+
+  const rand = ([a, b]: readonly [number, number]) => (a + Math.random() * Math.max(0, b - a)) * HOUR;
+  const clock = () => new Intl.DateTimeFormat('en-GB', { timeZone: env.TIMEZONE, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date());
+  const localHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: env.TIMEZONE, hour: 'numeric', hourCycle: 'h23' }).format(new Date()));
+  const prompt = (c: Chat) => systemPrompt({ level: c.level, corrections: c.corrections, now: clock(), facts: c.facts });
+
+  /** Keeps "typing…" showing. */
+  const typing = (chatId: number) => {
+    const ping = () => void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
+    ping();
+    const t = setInterval(ping, 4500);
+    return () => clearInterval(t);
+  };
+
+  /** Sends bubbles one by one with a human typing pause between them. */
+  const sendBubbles = async (chatId: number, bubbles: string[]) => {
+    let lastId: number | undefined;
+    for (let i = 0; i < bubbles.length; i++) {
+      const text = bubbles[i]!;
+      if (i > 0) {
+        void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
+        await sleep(Math.min(4500, Math.max(1000, 500 + text.length * 45)));
+      }
+      const reply_markup = i === bubbles.length - 1 ? buttons() : undefined;
+      const m = await bot.api.sendMessage(chatId, toTelegramHtml(text), { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup })
+        .catch(() => bot.api.sendMessage(chatId, text, { reply_markup }));
+      lastId = m.message_id;
+    }
+    if (lastId !== undefined) store.saveBurst(chatId, lastId, bubbles.join('\n'));
+  };
+
+  /** Asks the model, then sends the reply as bubbles and saves everything. `extra` is a one-off cue that isn't stored. */
+  const speak = async (chatId: number, chat: Chat, history: Msg[], extra?: string, reactTo?: number) => {
+    const stopTyping = typing(chatId);
+    let raw: string;
+    try {
+      raw = await brain.chat(prompt(chat), extra ? [...history, { role: 'user', content: extra }] : history);
+    } finally { stopTyping(); }
+    const p = parseReply(raw);
+    if (reactTo && p.react) await bot.api.setMessageReaction(chatId, reactTo, [{ type: 'emoji', emoji: p.react as '❤' }]).catch(() => {});
+    if (!p.bubbles.length && !p.react) p.bubbles.push('ん？');
+    const said: Msg[] = p.bubbles.length ? [{ role: 'assistant', content: p.bubbles.join('\n[next]\n') }] : [];
+    store.save(chatId, store.addFacts({ ...store.chat(chatId), messages: [...history, ...said] }, p.remember));
+    if (p.bubbles.length) await sendBubbles(chatId, p.bubbles);
+  };
 
   // Rin is a one-on-one friend: private chats only, and only the people on the list.
   bot.use(async (ctx, next) => {
     if (ctx.chat && ctx.chat.type !== 'private') return;
     if (allowed.size && ctx.from && !allowed.has(ctx.from.id)) {
-      if (ctx.message) await ctx.reply('ごめんね、知らない人とは話せないの 🙏 (This bot is private.)');
+      if (ctx.message) await ctx.reply('ごめんね、知らない人とは話せないの 🙏');
       return;
     }
     await next();
@@ -46,16 +80,13 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
 
   bot.command('start', async (ctx) => {
     const c = store.chat(ctx.chat.id);
-    await ctx.reply(
-      `やっほー！凛（りん）だよ 👋\n<i>Hiya! I'm Rin.</i>\n\n` +
-      `I'm from Tokyo, I work at a café and draw a lot. Talk to me about anything, in Japanese or English, and I'll answer in Japanese at your level. ` +
-      `Tap <b>🇬🇧 English</b> or <b>📖 Reading</b> under any of my messages if you get stuck.\n\n` +
-      `/level how hard my Japanese is (now: ${LEVEL_LABEL[c.level]})\n` +
-      `/fix my ✏️ corrections on or off (now: ${c.corrections ? 'on' : 'off'})\n` +
-      `/new forget our chat and start over`,
-      { parse_mode: 'HTML' });
+    store.save(ctx.chat.id, { ...c, lastUserAt: Date.now(), nextPingAt: Date.now() + rand(env.CHECKIN_AFTER_HOURS), pings: 0 });
+    if (c.messages.length) return ctx.reply('おかえり〜！😊');
+    await sendBubbles(ctx.chat.id, ['やっほー！凛（りん）だよ 👋\n*Hiya! I\'m Rin.*', 'とうきょうに すんでるの。よろしくね！\n*I live in Tokyo. Nice to meet you!*', 'ねえ、なまえ おしえて？😊\n*Hey, tell me your name?*']);
   });
-  bot.command('help', (ctx) => ctx.reply('/level change difficulty\n/fix corrections on/off\n/new start over\n\nUnder my messages: 🇬🇧 English translates, 📖 Reading shows furigana and romaji.'));
+
+  bot.command('help', (ctx) => ctx.reply(
+    'Just text me like a friend 😊\n\n/level how hard my Japanese is\n/fix ✏️ corrections on or off\n/memory what I remember about you\n/new start our chat over (I still remember you)\n\nUnder my messages: 🇬🇧 English translates, 📖 Reading shows furigana and romaji.'));
 
   bot.command('level', (ctx) => ctx.reply('どのレベルにする？ <i>Which level?</i>', { parse_mode: 'HTML', reply_markup: levelKeyboard(store.chat(ctx.chat.id).level) }));
 
@@ -72,24 +103,29 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
     const arg = ctx.match.trim().toLowerCase();
     const corrections = arg === 'on' ? true : arg === 'off' ? false : !c.corrections;
     store.save(ctx.chat.id, { ...c, corrections });
-    await ctx.reply(corrections ? '✏️ Corrections on. I’ll point out mistakes at the end of my messages.' : '🤐 Corrections off. I’ll just chat.');
+    await ctx.reply(corrections ? '✏️ Corrections on.' : '🤐 Corrections off.');
+  });
+
+  bot.command('memory', async (ctx) => {
+    const f = store.chat(ctx.chat.id).facts;
+    await ctx.reply(f.length ? `📓 What Rin remembers about you:\n\n${f.map((x) => `• ${x}`).join('\n')}` : '📓 Nothing yet. Tell her about yourself!');
   });
 
   bot.command('new', async (ctx) => {
     store.reset(ctx.chat.id);
-    await ctx.reply('🆕 OK, fresh start! はじめまして…なんてね 😄');
+    await ctx.reply('🆕 Fresh chat! (She still remembers you: /memory)');
   });
 
-  // 🇬🇧 English / 📖 Reading buttons work on the text of the message they sit under.
+  // 🇬🇧 English / 📖 Reading cover the whole burst the button sits under.
   bot.callbackQuery(['en', 'rd'], async (ctx) => {
     const m = ctx.callbackQuery.message;
-    const text = m && 'text' in m ? m.text : undefined;
+    const text = m ? store.burst(ctx.chat!.id, m.message_id) ?? ('text' in m ? m.text : undefined) : undefined;
     const key = `${ctx.chat!.id}:${m?.message_id}:${ctx.callbackQuery.data}`;
     if (!text || busy.has(key)) return ctx.answerCallbackQuery();
     busy.add(key);
     const en = ctx.callbackQuery.data === 'en';
     await ctx.answerCallbackQuery(en ? 'Translating…' : 'Adding readings…');
-    const done = typing(ctx);
+    const stop = typing(ctx.chat!.id);
     try {
       const out = await brain.explain(en ? 'english' : 'reading', text);
       await ctx.reply(`${en ? '🇬🇧' : '📖'} ${out}`, { reply_parameters: { message_id: m!.message_id, allow_sending_without_reply: true } });
@@ -97,51 +133,97 @@ export function buildBot(bot: Bot, env: Env, store: Store, brain: Brain) {
       console.error('[rin] button:', e);
       await ctx.reply(errorText(e));
     } finally {
-      done();
+      stop();
       busy.delete(key);
     }
   });
 
-  const clock = () => new Intl.DateTimeFormat('en-GB', { timeZone: env.TIMEZONE, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date());
+  /** Answers everything in the inbox, then anything that arrived while she was typing. */
+  const answer = async (chatId: number) => {
+    if (working.has(chatId)) return;
+    working.add(chatId);
+    try {
+      for (let box = inbox.get(chatId); box?.texts.length; box = inbox.get(chatId)) {
+        inbox.delete(chatId);
+        const chat = store.chat(chatId);
+        const history: Msg[] = [...chat.messages, { role: 'user' as const, content: box.texts.join('\n') }].slice(-env.HISTORY);
+        while (history[0]?.role === 'assistant') history.shift();
+        try {
+          await speak(chatId, chat, history, undefined, box.lastMsgId);
+        } catch (e) {
+          console.error('[rin] error:', e);
+          // Keep what they said so the next message carries on from it.
+          store.save(chatId, { ...store.chat(chatId), messages: history });
+          await bot.api.sendMessage(chatId, errorText(e)).catch(() => {});
+        }
+      }
+    } finally {
+      working.delete(chatId);
+    }
+  };
 
-  bot.on(['message:text', 'message:sticker', 'message:photo'], async (ctx) => {
-    if (ctx.message.text?.startsWith('/')) return;
-    const chatId = ctx.chat.id;
-    if (busy.has(`chat:${chatId}`)) return;
-    const m = ctx.message;
+  bot.on(['message:text', 'message:sticker', 'message:photo', 'message:voice'], async (ctx: Context) => {
+    const m = ctx.message!;
+    if (m.text?.startsWith('/')) return;
+    const chatId = ctx.chat!.id;
     const said = m.sticker ? `[sends a sticker ${m.sticker.emoji ?? ''}]`
       : m.photo ? `[sends a photo you can't open${m.caption ? `, with the caption: ${m.caption}` : ''}]`
+      : m.voice ? '[sends a voice note you can\'t play right now]'
       : m.text!.trim();
 
-    busy.add(`chat:${chatId}`);
-    const done = typing(ctx);
-    try {
-      const chat = store.chat(chatId);
-      const messages: Msg[] = [...chat.messages, { role: 'user' as const, content: said }].slice(-env.HISTORY);
-      if (messages[0]?.role === 'assistant') messages.shift();
-      const reply = await brain.chat(systemPrompt(chat.level, chat.corrections, clock()), messages);
-      store.save(chatId, { ...chat, messages: [...messages, { role: 'assistant' as const, content: reply }] });
-      done();
-      await send(ctx, reply);
-    } catch (e) {
-      console.error('[rin] error:', e);
-      await ctx.reply(errorText(e));
-    } finally {
-      done();
-      busy.delete(`chat:${chatId}`);
-    }
+    const c = store.chat(chatId);
+    store.save(chatId, { ...c, lastUserAt: Date.now(), nextPingAt: Date.now() + rand(env.CHECKIN_AFTER_HOURS), pings: 0 });
+
+    const box = inbox.get(chatId) ?? { texts: [], lastMsgId: 0 };
+    box.texts.push(said);
+    box.lastMsgId = m.message_id;
+    if (box.timer) clearTimeout(box.timer);
+    box.timer = setTimeout(() => void answer(chatId), GATHER_MS);
+    inbox.set(chatId, box);
   });
 
-  bot.on('message', (ctx) => ctx.reply('ごめん、テキストかスタンプでお願い！ (Text or stickers only.)'));
+  bot.on('message', (ctx) => ctx.reply('ごめん、それ開けない 😅'));
+
+  /** Rin texts first when you've been quiet for a while, at sensible hours, and gives up after a couple of tries. */
+  const checkIns = async () => {
+    if (!env.CHECKIN_MAX) return;
+    const h = localHour();
+    const [from, to] = env.CHECKIN_HOURS;
+    if (h < from || h >= to) return;
+    for (const chatId of store.chatIds()) {
+      if (allowed.size && !allowed.has(chatId)) continue;
+      const c = store.chat(chatId);
+      if (!c.lastUserAt || !c.nextPingAt || Date.now() < c.nextPingAt || c.pings >= env.CHECKIN_MAX) continue;
+      if (working.has(chatId) || inbox.has(chatId)) continue;
+      working.add(chatId);
+      try {
+        const hours = Math.round((Date.now() - c.lastUserAt) / HOUR);
+        const cue = `[No new message from your friend: it's been about ${hours} hours since they last texted${c.pings ? ', and they haven\'t answered your last text yet' : ''}. Text them first, the way a real friend would: ask how they're doing or how something they told you went, share something from your day, or bring up something fun (a creepy story, a song, a Japan thing). Don't make a big deal of the silence.]`;
+        const history = c.messages.slice(-env.HISTORY);
+        while (history[0]?.role === 'assistant') history.shift();
+        store.save(chatId, { ...c, pings: c.pings + 1, nextPingAt: Date.now() + rand([18, 30]) });
+        await speak(chatId, { ...c }, history, cue);
+        console.log(`[rin] checked in on ${chatId} after ${hours}h`);
+      } catch (e) {
+        console.error('[rin] check-in failed:', e);
+      } finally {
+        working.delete(chatId);
+      }
+    }
+  };
+  const timer = setInterval(() => void checkIns(), 10 * 60_000);
+  setTimeout(() => void checkIns(), 60_000);
 
   bot.catch((err) => {
     if (err.error instanceof GrammyError) console.error('[rin] telegram:', err.error.description);
     else console.error('[rin] error:', err.error);
   });
+
+  return { stop: () => clearInterval(timer), checkIns };
 }
 
 function errorText(e: unknown): string {
   if (e instanceof LlmError && e.kind === 'auth') return '⚠️ The language model key isn’t working. Check LLM_API_KEY in .env.';
-  if (e instanceof LlmError && e.kind === 'rate') return '😵 ちょっと疲れた… (Free-tier limit hit. Try again in a minute.)';
-  return '⚠️ 電波わるいかも… (Couldn’t reach the model. Try again.)';
+  if (e instanceof LlmError && e.kind === 'rate') return 'ごめん、ちょっと今バタバタしてる💦 またあとで！\n(Free-tier limit hit. Try again in a bit.)';
+  return 'あれ、電波わるいかも…📶 もう一回送って？\n(Couldn’t reach the model. Try again.)';
 }
