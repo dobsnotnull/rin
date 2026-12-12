@@ -33,6 +33,16 @@ export class Store {
       CREATE TABLE IF NOT EXISTS bursts (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (chat_id, message_id));`);
   }
 
+  /** Rows changed since it was opened (tells the cloud copy when to save). */
+  changes(): number {
+    return (this.db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+  }
+
+  /** Writes a clean copy of the whole database to a new file. */
+  snapshot(to: string) {
+    this.db.prepare('VACUUM INTO ?').run(to);
+  }
+
   chat(id: number): Chat {
     const r = this.db.prepare('SELECT data FROM chats WHERE id = ?').get(id) as { data: string } | undefined;
     const base: Chat = { messages: [], level: this.defaults.level, corrections: true, facts: [...this.defaults.facts], lastUserAt: 0, nextPingAt: 0, pings: 0, sinceReact: 0 };
